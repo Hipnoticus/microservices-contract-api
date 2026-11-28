@@ -150,8 +150,9 @@ export class AdminDataService {
              o.CustomerEmail AS customerEmail, o.OrderStatusID AS statusId, os.Name AS statusName, o.Total AS total,
              o.FormaPagamento AS paymentMethodId, fp.Name AS paymentMethod, o.MainGoal AS mainGoal, o.Identifier AS identifier,
              CONVERT(varchar(19), o.DateCreated, 126) AS dateCreated,
-             (SELECT COUNT(*) FROM tbSchedule s WHERE s.OrderNumber = o.ID) AS reserved,
-             (SELECT COUNT(*) FROM tbSessions s WHERE s.OrderNumber = o.ID) AS confirmed
+             -- OrderNumber is an order ID only on the order's own client's rows (ControleWeb writes running numbers)
+             (SELECT COUNT(*) FROM tbSchedule s WHERE s.OrderNumber = o.ID AND s.ClientID = o.CustomerID) AS reserved,
+             (SELECT COUNT(*) FROM tbSessions s WHERE s.OrderNumber = o.ID AND s.ClientID = o.CustomerID) AS confirmed
       FROM tbOrders o
       LEFT JOIN tbCustomers c ON c.ID = o.CustomerID
       LEFT JOIN tbOrdersStatus os ON os.ID = o.OrderStatusID

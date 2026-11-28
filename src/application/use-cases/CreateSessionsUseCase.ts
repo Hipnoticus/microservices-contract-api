@@ -64,13 +64,15 @@ export class CreateSessionsUseCase {
     }
     const order = orders[0];
 
-    // Check if schedule already exists for this order (prevent duplicates)
+    // Check if schedule already exists for this order (prevent duplicates). Through the order's treatment
+    // (tbTreatments.OrderNumber = order ID): on ControleWeb rows tbSchedule/tbSessions.OrderNumber is the client's
+    // running entry number, which can equal an order ID since the 2026-11-28 renumbering.
     const existingSchedule = await this.sequelize.query(
-      `SELECT COUNT(*) as cnt FROM tbSchedule WHERE OrderNumber = :orderId`,
+      `SELECT COUNT(*) as cnt FROM tbSchedule s JOIN tbTreatments t ON t.ID = s.Treatment WHERE t.OrderNumber = :orderId`,
       { replacements: { orderId }, type: QueryTypes.SELECT },
     ) as any[];
     const existingSessions = await this.sequelize.query(
-      `SELECT COUNT(*) as cnt FROM tbSessions WHERE OrderNumber = :orderId`,
+      `SELECT COUNT(*) as cnt FROM tbSessions s JOIN tbTreatments t ON t.ID = COALESCE(s.TreatmentID, s.Treatment) WHERE t.OrderNumber = :orderId`,
       { replacements: { orderId }, type: QueryTypes.SELECT },
     ) as any[];
 
