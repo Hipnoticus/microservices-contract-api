@@ -1,4 +1,4 @@
-import { Controller, Post, Body, Inject, Req, HttpException, HttpStatus } from '@nestjs/common';
+import { Controller, Post, Body, Inject, Optional, Req, HttpException, HttpStatus } from '@nestjs/common';
 import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { Sequelize, QueryTypes } from 'sequelize';
 import { Logger } from '../../../shared/logger/Logger';
@@ -7,6 +7,8 @@ import { clientIp } from '../ClientIp';
 import { leadRateLimiter } from '../RateLimiter';
 import { verifyStaffToken } from '../auth/StaffAuth';
 import { requireTurnstile, TURNSTILE_BODY_FIELD } from '../Turnstile';
+import { MailingService } from '../../../application/mailing/MailingService';
+import { mauticEnabled } from '../../../infrastructure/mailing/MauticClient';
 
 const logger = new Logger('LeadController');
 
@@ -19,6 +21,10 @@ const logger = new Logger('LeadController');
  * is validated (full name, a permanent e-mail, valid phone/CPF when sent). The Interspire API credentials come from
  * the environment: INTERSPIRE_USERNAME, INTERSPIRE_TOKEN (zeus .env.prod; dev: untracked secrets/interspire.env).
  * Without a token the lead is still stored in tbLeads and Interspire is skipped.
+ *
+ * MAUTIC_ENABLED=true (dev now; production at the Interspire cutover) sends the lead to Mautic instead: contact on the
+ * Hipnoticus instance, segment iem-list-<INTERSPIRE_LEADS_LIST_ID> (the imported list 26), through the limited API user
+ * (MailingService, MauticClient). Interspire is then not called at all.
  *
  * Cloudflare Turnstile (same verifier as POST /orders): Moses renders its own widget on the lead form, because a
  * token works once and cannot be shared with the Pagamento step, and sends it as body.turnstileToken. It is checked
@@ -43,7 +49,8 @@ export class LeadController {
   private readonly mailingListId = process.env.INTERSPIRE_LEADS_LIST_ID || '26'; // Probable clients list
   private warnedNoToken = false;
 
-  constructor(@Inject('DATABASE') private readonly db: Sequelize) {}
+  constructor(@Inject('DATABASE') private readonly db: Sequelize,
+              @Optional() @Inject('MAILING') private readonly mailing: MailingService = new MailingService()) {}
 
   @Post('register')
   @ApiOperation({ summary: 'Register a lead (unlogged visitor) to Interspire Email Marketer (public, validated, rate limited per IP)' })
@@ -64,8 +71,19 @@ export class LeadController {
     const firstName = nameParts[0] || '';
     const lastName = nameParts.slice(1).join(' ') || '';
 
-    // 1. Register on Interspire Email Marketer
-    if (!this.interspireToken) {
+    // 1. Register on Mautic (MAUTIC_ENABLED) or Interspire Email Marketer
+    if (mauticEnabled()) {
+      try {
+        const contact = await this.mailing.subscribe('hipnoticus', parseInt(this.mailingListId, 10) || 26, email, {
+          firstname: firstName, lastname: lastName, call_name: firstName, iem_full_name: name,
+          ...(phone ? { phone } : {}), ...(cpf ? { iem_cpfcnpj: cpf } : {}),
+        }, ['source-moses-lead']);
+        logger.info(`Lead registered on Mautic: contact ${contact}`);
+      } catch (err: any) {
+        logger.error(`Mautic lead registration failed: ${err.message}`);
+        // Non-blocking, like the Interspire call
+      }
+    } else if (!this.interspireToken) {
       if (!this.warnedNoToken) {
         logger.warn('INTERSPIRE_TOKEN is not set: leads are stored in tbLeads but not sent to Interspire');
         this.warnedNoToken = true;

@@ -13,6 +13,7 @@ import { Logger } from './shared/logger/Logger';
 import { AppModule } from './app.module';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { internalAuthFromEnv, internalAuthMiddleware } from './interfaces/http/auth/InternalAuth';
+import { callerRoutesMiddleware } from './interfaces/http/auth/CallerRoutes';
 
 /**
  * Routes ContractAPI serves without a gateway signature or caller token (AGENTS.md "Internal-call authentication"):
@@ -23,6 +24,8 @@ export const INTERNAL_AUTH_PUBLIC_ROUTES = [
   'POST /orders', 'POST /payments/process', 'GET /payments/status/*', 'GET /payments/stream/*',
   'POST /payments/webhook/banco-inter', 'POST /payments/webhook/banco-inter/pix', 'POST /leads/register',
   'GET /contratar/prefill/*', '/google-calendar/**',
+  // old Interspire unsubscribe.php/confirm.php links, sent here by the email.* nginx (MailingController); not on the gateway
+  'GET /mailing/legacy/unsubscribe', 'GET /mailing/legacy/confirm',
 ];
 
 const logger = new Logger('Main');
@@ -39,6 +42,8 @@ async function bootstrap(): Promise<void> {
   app.use(internalAuthMiddleware(internalAuthFromEnv(INTERNAL_AUTH_PUBLIC_ROUTES,
     [{ header: 'X-Internal-Token', list: process.env.AUDIT_TOKEN ? 'gateway:' + process.env.AUDIT_TOKEN : '' }]),
     (level, msg) => (level === 'warn' ? logger.warn(msg) : logger.info(msg))));
+  // Low-trust callers (the WordPress site) only on their own routes (CallerRoutes.ts)
+  app.use(callerRoutesMiddleware(undefined, (msg) => logger.warn(msg)));
 
   // API docs only where explicitly enabled (dev). In production they mapped every payment route for an attacker
   // (incident 20261118).

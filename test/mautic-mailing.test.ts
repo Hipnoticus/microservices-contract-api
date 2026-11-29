@@ -1,0 +1,259 @@
+import 'reflect-metadata';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { createHash } from 'crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { HttpException } from '@nestjs/common';
+import { MauticClient, mauticConfig, mauticEnabled, DNC_UNSUBSCRIBED } from '../src/infrastructure/mailing/MauticClient';
+import { MailingService, cleanFields } from '../src/application/mailing/MailingService';
+import { MailingController } from '../src/interfaces/http/controllers/MailingController';
+import { LeadController } from '../src/interfaces/http/controllers/LeadController';
+import { CALLER_PROP } from '../src/interfaces/http/auth/InternalAuth';
+import { allowedForCaller, callerRoutesMiddleware } from '../src/interfaces/http/auth/CallerRoutes';
+
+// Mautic replaces Interspire (websites/mautic). These tests fake Mautic's REST API: every call is recorded.
+type Call = { method: string; url: string; auth: string; body: any };
+let calls: Call[] = [];
+let segments: any[] = [];
+let contactsByEmail: Record<string, number> = {};
+let nextId = 100;
+
+const fakeFetch = async (url: string, init: any = {}) => {
+  const body = init.body ? JSON.parse(init.body) : undefined;
+  calls.push({ method: init.method, url, auth: init.headers?.Authorization, body });
+  const path = url.replace(/^https?:\/\/[^/]+\/api\//, '');
+  let status = 200;
+  let json: any = { success: 1 };
+  if (path === 'contacts/new') {
+    const e = String(body.email).toLowerCase();
+    contactsByEmail[e] ??= nextId++;
+    status = 201; json = { contact: { id: contactsByEmail[e] } };
+  } else if (path.startsWith('contacts?search=')) {
+    const e = decodeURIComponent(path.split('search=')[1].split('&')[0]).replace(/^email:/, '');
+    const id = contactsByEmail[e];
+    json = { total: id ? 1 : 0, contacts: id ? { [id]: { id, fields: { all: { email: e } } } } : [] };
+  } else if (path.startsWith('segments?')) {
+    json = { total: segments.length, lists: Object.fromEntries(segments.map(s => [s.id, s])) };
+  }
+  return { status, text: async () => JSON.stringify(json) };
+};
+
+const cfg = { url: 'http://mautic-hipnoticus-nginx:8081', user: 'api-contract', password: 'pw-123' };
+const client = () => new MauticClient(cfg, fakeFetch);
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+
+let dir = '';
+function writeLookup() {
+  writeFileSync(join(dir, 'legacy-hipnoticus.json'), JSON.stringify({
+    brand: 'hipnoticus', segments: { 10: 7, 20: 15 },
+    u: { [sha('1234:abcdef0123456789')]: ['maria.silva@gmail.com', 10] },
+    c: { [sha('joao@gmail.com:c0ffee0123')]: ['joao@gmail.com', 20] },
+  }));
+}
+
+const saved = { enabled: process.env.MAUTIC_ENABLED, callers: process.env.MAILING_SUBSCRIBE_CALLERS };
+beforeEach(() => {
+  calls = []; nextId = 100;
+  contactsByEmail = { 'maria.silva@gmail.com': 41, 'joao@gmail.com': 42 };
+  segments = [{ id: 20, alias: 'iem-list-26' }, { id: 7, alias: 'iem-list-10' }];
+  dir = mkdtempSync(join(tmpdir(), 'mailing-'));
+  writeLookup();
+  process.env.MAUTIC_ENABLED = 'true';
+  delete process.env.MAILING_SUBSCRIBE_CALLERS;
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  for (const [k, v] of Object.entries({ MAUTIC_ENABLED: saved.enabled, MAILING_SUBSCRIBE_CALLERS: saved.callers })) {
+    if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+});
+
+describe('MauticClient', () => {
+  test('feature flag and per-brand config come from the environment, default off', () => {
+    expect(mauticEnabled({})).toBe(false);
+    expect(mauticEnabled({ MAUTIC_ENABLED: 'false' })).toBe(false);
+    expect(mauticEnabled({ MAUTIC_ENABLED: 'TRUE' })).toBe(true);
+    expect(mauticConfig('hipnoticus', {})).toBeNull();
+    expect(mauticConfig('hipnoonline', { MAUTIC_HIPNOONLINE_URL: 'http://x:8081/', MAUTIC_HIPNOONLINE_USER: 'u', MAUTIC_HIPNOONLINE_PASSWORD: 'p' }))
+      .toEqual({ url: 'http://x:8081', user: 'u', password: 'p' });
+  });
+
+  test('upsertContact posts the fields with basic auth and returns the id', async () => {
+    const id = await client().upsertContact('new@gmail.com', { firstname: 'Ana' }, ['t1']);
+    expect(id).toBe(100);
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].url).toBe('http://mautic-hipnoticus-nginx:8081/api/contacts/new');
+    expect(calls[0].auth).toBe('Basic ' + Buffer.from('api-contract:pw-123').toString('base64'));
+    expect(calls[0].body).toEqual({ firstname: 'Ana', email: 'new@gmail.com', overwriteWithBlank: false, tags: ['t1'] });
+  });
+
+  test('an API error becomes a MauticError with the status, no secret in the message', async () => {
+    const failing = new MauticClient(cfg, async () => ({ status: 403, text: async () => '{"errors":[{"message":"denied"}]}' }));
+    await expect(failing.upsertContact('a@b.com')).rejects.toThrow(/Mautic POST contacts\/new: denied/);
+    await expect(failing.upsertContact('a@b.com')).rejects.not.toThrow(/pw-123/);
+  });
+
+  test('segment ids by alias, cached', async () => {
+    const c = client();
+    expect(await c.segmentId('iem-list-26')).toBe(20);
+    expect(await c.segmentId('iem-list-99')).toBeNull();
+    expect(calls.filter(x => x.url.includes('/segments?')).length).toBe(1);
+  });
+});
+
+describe('MailingService', () => {
+  const svc = () => new MailingService(() => client(), dir);
+
+  test('subscribe = contact + segment of the imported list', async () => {
+    const id = await svc().subscribe('hipnoticus', 26, ' Novo@Gmail.com ', { firstname: 'N' });
+    expect(id).toBe(100);
+    expect(calls.map(c => `${c.method} ${c.url.split('/api/')[1].split('?')[0]}`)).toEqual([
+      'POST contacts/new', 'GET segments', 'POST segments/20/contact/100/add']);
+    expect(calls[0].body.email).toBe('novo@gmail.com');
+  });
+
+  test('legacy unsubscribe with the right code: do-not-contact (unsubscribed) and off the segment', async () => {
+    const r = await svc().legacyUnsubscribe('hipnoticus', '1234', 'abcdef0123456789', '10');
+    expect(r).toEqual({ outcome: 'done', email: 'maria.silva@gmail.com' });
+    const dnc = calls.find(c => c.url.endsWith('/contacts/41/dnc/email/add'))!;
+    expect(dnc.body.reason).toBe(DNC_UNSUBSCRIBED);
+    expect(calls.some(c => c.url.endsWith('/segments/7/contact/41/remove'))).toBe(true);
+  });
+
+  test('legacy unsubscribe with a wrong code or a malformed id touches nothing', async () => {
+    expect((await svc().legacyUnsubscribe('hipnoticus', '1234', 'wrongcode000', '10')).outcome).toBe('invalid');
+    expect((await svc().legacyUnsubscribe('hipnoticus', '1234 OR 1', 'abcdef0123456789')).outcome).toBe('invalid');
+    expect((await svc().legacyUnsubscribe('hipnoticus', '1234', '')).outcome).toBe('invalid');
+    expect(calls.length).toBe(0);
+  });
+
+  test('no lookup file for the brand: unavailable, no call', async () => {
+    expect((await svc().legacyUnsubscribe('hipnoonline', '1', 'abcdef0123')).outcome).toBe('unavailable');
+    expect(calls.length).toBe(0);
+  });
+
+  test('legacy confirm puts the address on the list segment and drops the unconfirmed tag', async () => {
+    const r = await svc().legacyConfirm('hipnoticus', 'JOAO@gmail.com', 'c0ffee0123');
+    expect(r.outcome).toBe('done');
+    expect(calls.some(c => c.url.endsWith('/segments/15/contact/42/add'))).toBe(true);
+    const edit = calls.find(c => c.url.endsWith('/contacts/42/edit'))!;
+    expect(edit.body).toEqual({ tags: ['-iem-unconfirmed-20'] });
+  });
+
+  test('cleanFields keeps only known aliases and short values', () => {
+    expect(cleanFields({ firstname: ' Ana ', iem_full_name: 'Ana B', owner: 1, 'iem_x;drop': 'y', points: 9, phone: 21 }))
+      .toEqual({ firstname: 'Ana', iem_full_name: 'Ana B', phone: '21' });
+  });
+});
+
+describe('MailingController', () => {
+  const ctl = () => new MailingController(new MailingService(() => client(), dir));
+  const status = async (p: Promise<unknown>) => { try { await p; return 200; } catch (e) { return e instanceof HttpException ? e.getStatus() : -1; } };
+  const res = () => {
+    const r: any = { code: 0, headers: {} as Record<string, string>, body: '' };
+    r.status = (c: number) => { r.code = c; return r; };
+    r.set = (k: string, v: string) => { r.headers[k] = v; return r; };
+    r.send = (b: string) => { r.body = b; return r; };
+    return r;
+  };
+
+  test('POST /mailing/subscribe only for the listed internal callers', async () => {
+    const body = { brand: 'hipnoticus', list: 24, email: 'curso@gmail.com', fields: { firstname: 'C' } };
+    expect(await status(ctl().subscribe(body, {}))).toBe(403);
+    expect(await status(ctl().subscribe(body, { [CALLER_PROP]: 'gateway' }))).toBe(403);
+    expect(await status(ctl().subscribe(body, { [CALLER_PROP]: 'hipno-online' }))).toBe(403);
+    expect(calls.length).toBe(0);
+    segments.push({ id: 19, alias: 'iem-list-24' });
+    expect(await ctl().subscribe(body, { [CALLER_PROP]: 'hipnoticus-site' })).toEqual({ success: true, contact: 100 });
+    expect(calls.find(c => c.url.endsWith('/contacts/new'))!.body.tags).toEqual(['source-hipnoticus-site']);
+  });
+
+  test('POST /mailing/subscribe validates and answers 503 while Mautic is disabled', async () => {
+    const who = { [CALLER_PROP]: 'hipnoticus-site' };
+    expect(await status(ctl().subscribe({ brand: 'x', list: 1, email: 'a@b.com' }, who))).toBe(400);
+    expect(await status(ctl().subscribe({ list: 'abc', email: 'a@b.com' }, who))).toBe(400);
+    expect(await status(ctl().subscribe({ list: 1, email: 'not-an-email' }, who))).toBe(400);
+    process.env.MAUTIC_ENABLED = 'false';
+    expect(await status(ctl().subscribe({ list: 1, email: 'a@b.com' }, who))).toBe(503);
+    expect(calls.length).toBe(0);
+  });
+
+  test('legacy unsubscribe page: keys are case-insensitive like Interspire, HTML is escaped', async () => {
+    const r = res();
+    await ctl().legacyUnsubscribe({ brand: 'hipnoticus', m: '1234', C: 'abcdef0123456789', L: '10', N: '5' }, { headers: {} }, r);
+    expect(r.code).toBe(200);
+    expect(r.body).toContain('maria.silva@gmail.com');
+    expect(r.headers['Content-Type']).toContain('text/html');
+    const bad = res();
+    await ctl().legacyUnsubscribe({ brand: 'hipnoticus', M: '1', C: '<script>x</script>' }, { headers: {} }, bad);
+    expect(bad.code).toBe(404);
+    expect(bad.body).not.toContain('<script>');
+  });
+
+  test('legacy links answer 503 while Mautic is disabled, 404 for an unknown brand', async () => {
+    process.env.MAUTIC_ENABLED = '';
+    const r = res();
+    await ctl().legacyConfirm({ brand: 'hipnoticus', E: 'joao@gmail.com', C: 'c0ffee0123' }, { headers: {} }, r);
+    expect(r.code).toBe(503);
+    const u = res();
+    await ctl().legacyUnsubscribe({ brand: 'evil', M: '1', C: 'abcdef' }, { headers: {} }, u);
+    expect(u.code).toBe(404);
+    expect(calls.length).toBe(0);
+  });
+});
+
+describe('POST /leads/register with MAUTIC_ENABLED', () => {
+  const savedLead = { turnstile: process.env.TURNSTILE_SECRET, jwt: process.env.JWT_HS256_KEY, interspire: process.env.INTERSPIRE_TOKEN, fetch: globalThis.fetch };
+  afterEach(() => {
+    for (const [k, v] of Object.entries({ TURNSTILE_SECRET: savedLead.turnstile, JWT_HS256_KEY: savedLead.jwt, INTERSPIRE_TOKEN: savedLead.interspire })) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    globalThis.fetch = savedLead.fetch;
+  });
+
+  test('the lead goes to Mautic (list 26 segment), never to Interspire', async () => {
+    process.env.TURNSTILE_SECRET = 'test-secret-0123456789';
+    process.env.INTERSPIRE_TOKEN = 'interspire-token-should-not-be-used';
+    const outside: string[] = [];
+    (globalThis as any).fetch = async (url: string) => {
+      outside.push(String(url));
+      return { ok: true, status: 200, json: async () => ({ success: true }), text: async () => '' };
+    };
+    const db = { query: async () => [] };
+    const lead = new LeadController(db as any, new MailingService(() => client(), dir));
+    const r = await lead.registerLead({ name: 'Maria da Silva', email: 'maria.nova@gmail.com', phone: '(21) 99876-5432', cpf: '', turnstileToken: 'ok' },
+      { headers: { 'cf-connecting-ip': '198.51.100.7' } });
+    expect(r).toEqual({ success: true });
+    expect(outside.some(u => u.includes('xml.php'))).toBe(false);
+    const created = calls.find(c => c.url.endsWith('/contacts/new'))!;
+    expect(created.body.email).toBe('maria.nova@gmail.com');
+    expect(created.body.firstname).toBe('Maria');
+    expect(created.body.iem_full_name).toBe('Maria da Silva');
+    expect(created.body.tags).toEqual(['source-moses-lead']);
+    expect(calls.some(c => c.url.endsWith('/segments/20/contact/100/add'))).toBe(true);
+  });
+});
+
+describe('CallerRoutes: the WordPress caller token only works on POST /mailing/subscribe', () => {
+  test('hipnoticus-site is limited, other callers and the gateway are not', () => {
+    expect(allowedForCaller('hipnoticus-site', 'POST', '/mailing/subscribe')).toBe(true);
+    expect(allowedForCaller('hipnoticus-site', 'POST', '/mailing/subscribe/?x=1')).toBe(true);
+    expect(allowedForCaller('hipnoticus-site', 'GET', '/mailing/subscribe')).toBe(false);
+    expect(allowedForCaller('hipnoticus-site', 'POST', '/payments/external/charge')).toBe(false);
+    expect(allowedForCaller('HIPNOTICUS-SITE', 'GET', '/admin/customers')).toBe(false);
+    expect(allowedForCaller('hipno-online', 'POST', '/payments/external/charge')).toBe(true);
+    expect(allowedForCaller('gateway', 'GET', '/admin/customers')).toBe(true);
+    expect(allowedForCaller(undefined, 'GET', '/packages')).toBe(true);
+  });
+
+  test('the middleware answers 403 and does not call next', () => {
+    let nexted = false;
+    const res: any = { headers: {}, setHeader(k: string, v: string) { this.headers[k] = v; }, end(b: string) { this.body = b; } };
+    callerRoutesMiddleware(undefined, () => undefined)({ [CALLER_PROP]: 'hipnoticus-site', method: 'GET', originalUrl: '/admin/x' }, res, () => { nexted = true; });
+    expect(nexted).toBe(false);
+    expect(res.statusCode).toBe(403);
+    callerRoutesMiddleware(undefined, () => undefined)({ [CALLER_PROP]: 'hipnoticus-site', method: 'POST', originalUrl: '/mailing/subscribe' }, res, () => { nexted = true; });
+    expect(nexted).toBe(true);
+  });
+});

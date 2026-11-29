@@ -40,6 +40,7 @@ describe('POST /leads/register and Turnstile', () => {
     process.env.TURNSTILE_SECRET = SECRET;
     process.env.JWT_HS256_KEY = JWT_KEY;
     delete process.env.INTERSPIRE_TOKEN;
+    delete process.env.MAUTIC_ENABLED;   // these tests cover the Interspire path (Mautic: mautic-mailing.test.ts)
     siteverify = []; otherFetches = []; inserts = []; siteverifyReply = { success: true };
     (globalThis as any).fetch = async (url: string, init: any) => {
       if (String(url).includes('siteverify')) {

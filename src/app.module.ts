@@ -26,6 +26,8 @@ import { CustomerCardController } from './interfaces/http/controllers/CustomerCa
 import { TreatmentController } from './interfaces/http/controllers/TreatmentController';
 import { NFSeController } from './interfaces/http/controllers/NFSeController';
 import { LeadController } from './interfaces/http/controllers/LeadController';
+import { MailingController } from './interfaces/http/controllers/MailingController';
+import { MailingService } from './application/mailing/MailingService';
 import { HealthController } from './interfaces/http/controllers/HealthController';
 import { ExternalPaymentController } from './interfaces/http/controllers/ExternalPaymentController';
 import { SqlExternalChargeStore } from './application/payment/ExternalCharges';
@@ -55,8 +57,10 @@ const logger = new Logger('AppModule');
   controllers: [OrderController, PackageController, PaymentMethodController, OrderStatusController, PaymentController, ConfigController, ScheduleController, CustomerCardController, TreatmentController, NFSeController, LeadController, HealthController, ExternalPaymentController, GoogleCalendarController,
     AdminAgendaController, AdminCustomerController, AdminTreatmentController, AdminSettingsController, AdminHomeController,
     AdminQuestionnaireController, AdminClientActionsController, AdminContentController, AdminLogsController, InternalAuditController,
-    ContratarPrefillController],
+    ContratarPrefillController, MailingController],
   providers: [
+    // Mautic (replaces Interspire): POST /mailing/subscribe, legacy unsubscribe/confirm, and the leads when MAUTIC_ENABLED=true
+    { provide: 'MAILING', useFactory: () => new MailingService() },
     {
       provide: 'AUDIT',
       useFactory: (db: Sequelize) => {
