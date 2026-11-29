@@ -25,7 +25,9 @@ export const INTERNAL_AUTH_PUBLIC_ROUTES = [
   'POST /payments/webhook/banco-inter', 'POST /payments/webhook/banco-inter/pix', 'POST /leads/register',
   'GET /contratar/prefill/*', '/google-calendar/**',
   // old Interspire unsubscribe.php/confirm.php links, sent here by the email.* nginx (MailingController); not on the gateway
-  'GET /mailing/legacy/unsubscribe', 'GET /mailing/legacy/confirm',
+  'GET /mailing/legacy/unsubscribe', 'POST /mailing/legacy/unsubscribe', 'GET /mailing/legacy/confirm',
+  // Turnstile check of Mautic form submissions, asked by the same email.* nginx before it passes a form on
+  'POST /mailing/form-turnstile',
 ];
 
 const logger = new Logger('Main');

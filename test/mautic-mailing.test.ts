@@ -179,16 +179,47 @@ describe('MailingController', () => {
     expect(calls.length).toBe(0);
   });
 
-  test('legacy unsubscribe page: keys are case-insensitive like Interspire, HTML is escaped', async () => {
+  const LINK = { brand: 'hipnoticus', m: '1234', C: 'abcdef0123456789', L: '10', N: '5' };
+
+  test('GET of an unsubscribe link (a person or a mail scanner) only shows the confirm button', async () => {
     const r = res();
-    await ctl().legacyUnsubscribe({ brand: 'hipnoticus', m: '1234', C: 'abcdef0123456789', L: '10', N: '5' }, { headers: {} }, r);
+    await ctl().legacyUnsubscribe(LINK, { headers: {} }, r);
+    expect(r.code).toBe(200);
+    expect(r.body).toContain('<form method="post">');
+    expect(r.body).toContain('name="confirm" value="1"');
+    expect(r.body).not.toContain('maria.silva@gmail.com');   // the GET does not reveal the address
+    expect(r.headers['Cache-Control']).toBe('no-store');
+    expect(calls.length).toBe(0);                            // nothing looked up or written in Mautic
+  });
+
+  test('POST without confirm=1 or the one-click body changes nothing', async () => {
+    for (const body of [{}, { confirm: '0' }, { 'List-Unsubscribe': 'yes' }, undefined, 'List-Unsubscribe=One-Click']) {
+      const r = res();
+      await ctl().legacyUnsubscribePost(LINK, body as any, { headers: {} }, r);
+      expect(r.body).toContain('<form method="post">');
+    }
+    expect(calls.length).toBe(0);
+  });
+
+  test('POST confirm=1 (the button): keys are case-insensitive like Interspire, do-not-contact', async () => {
+    const r = res();
+    await ctl().legacyUnsubscribePost(LINK, { confirm: '1' }, { headers: {} }, r);
     expect(r.code).toBe(200);
     expect(r.body).toContain('maria.silva@gmail.com');
     expect(r.headers['Content-Type']).toContain('text/html');
+    expect(calls.some(c => c.url.endsWith('/contacts/41/dnc/email/add'))).toBe(true);
     const bad = res();
-    await ctl().legacyUnsubscribe({ brand: 'hipnoticus', M: '1', C: '<script>x</script>' }, { headers: {} }, bad);
+    await ctl().legacyUnsubscribePost({ brand: 'hipnoticus', M: '1', C: '<script>x</script>' }, { confirm: '1' }, { headers: {} }, bad);
     expect(bad.code).toBe(404);
     expect(bad.body).not.toContain('<script>');
+  });
+
+  test('RFC 8058 one-click POST of a mailbox provider unsubscribes without the button', async () => {
+    const r = res();
+    await ctl().legacyUnsubscribePost(LINK, { 'List-Unsubscribe': 'One-Click' }, { headers: {} }, r);
+    expect(r.code).toBe(200);
+    const dnc = calls.find(c => c.url.endsWith('/contacts/41/dnc/email/add'))!;
+    expect(dnc.body.reason).toBe(DNC_UNSUBSCRIBED);
   });
 
   test('legacy links answer 503 while Mautic is disabled, 404 for an unknown brand', async () => {
@@ -199,7 +230,62 @@ describe('MailingController', () => {
     const u = res();
     await ctl().legacyUnsubscribe({ brand: 'evil', M: '1', C: 'abcdef' }, { headers: {} }, u);
     expect(u.code).toBe(404);
+    const d = res();
+    await ctl().legacyUnsubscribePost({ brand: 'hipnoticus', M: '1234', C: 'abcdef0123456789' }, { confirm: '1' }, { headers: {} }, d);
+    expect(d.code).toBe(503);
     expect(calls.length).toBe(0);
+  });
+});
+
+describe('POST /mailing/form-turnstile (Mautic forms, asked by the email.* nginx)', () => {
+  const sv: any[] = [];
+  let reply: any = { success: true };
+  const f = async (url: string, init: any) => { sv.push({ url, body: String(init.body) }); return { ok: true, status: 200, json: async () => reply }; };
+  const ctl = (secret = 'mautic-widget-secret', production = true) => {
+    const c = new MailingController(new MailingService(() => client(), dir));
+    c.turnstileOpts = () => ({ secret, production, fetchFn: f as any });
+    return c;
+  };
+  const status = async (p: Promise<unknown>) => { try { await p; return 204; } catch (e) { return e instanceof HttpException ? e.getStatus() : -1; } };
+  let n = 0;
+  const req = () => ({ headers: { 'x-forwarded-for': `203.0.113.${++n % 250}` } });
+  beforeEach(() => { sv.length = 0; reply = { success: true }; });
+
+  test('no token: 403 without asking Cloudflare', async () => {
+    expect(await status(ctl().formTurnstile({ brand: 'hipnoticus' }, req()))).toBe(403);
+    expect(await status(ctl().formTurnstile({ brand: 'hipnoticus', token: '' }, req()))).toBe(403);
+    expect(sv.length).toBe(0);
+  });
+
+  test('a valid token passes with the Mautic widget secret and the visitor IP', async () => {
+    expect(await status(ctl().formTurnstile({ brand: 'hipnoonline', token: 'tok' }, req()))).toBe(204);
+    const form = new URLSearchParams(sv[0].body);
+    expect(form.get('secret')).toBe('mautic-widget-secret');
+    expect(form.get('remoteip')).toMatch(/^203\.0\.113\./);
+  });
+
+  test('a rejected token is 403; an unknown brand is 400', async () => {
+    reply = { success: false, 'error-codes': ['invalid-input-response'] };
+    expect(await status(ctl().formTurnstile({ brand: 'hipnoticus', token: 'bad' }, req()))).toBe(403);
+    expect(await status(ctl().formTurnstile({ brand: 'evil', token: 'tok' }, req()))).toBe(400);
+  });
+
+  test('production without MAUTIC_TURNSTILE_SECRET refuses every form (fail closed)', async () => {
+    expect(await status(ctl('', true).formTurnstile({ brand: 'hipnoticus', token: 'tok' }, req()))).toBe(403);
+    expect(sv.length).toBe(0);
+  });
+
+  test('the default options use MAUTIC_TURNSTILE_SECRET, never the Moses TURNSTILE_SECRET', () => {
+    const saved = { m: process.env.MAUTIC_TURNSTILE_SECRET, t: process.env.TURNSTILE_SECRET };
+    process.env.TURNSTILE_SECRET = 'moses-secret';
+    delete process.env.MAUTIC_TURNSTILE_SECRET;
+    const c = new MailingController(new MailingService(() => client(), dir));
+    expect(c.turnstileOpts().secret).toBe('');
+    process.env.MAUTIC_TURNSTILE_SECRET = 'mautic-secret';
+    expect(c.turnstileOpts().secret).toBe('mautic-secret');
+    for (const [k, v] of Object.entries({ MAUTIC_TURNSTILE_SECRET: saved.m, TURNSTILE_SECRET: saved.t })) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
   });
 });
 

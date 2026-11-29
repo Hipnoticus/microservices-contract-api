@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Body, Query, Req, Res, HttpException, HttpStatus, Inject } from '@nestjs/common';
+import { Controller, Get, Post, Body, Query, Req, Res, HttpCode, HttpException, HttpStatus, Inject } from '@nestjs/common';
 import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { Logger } from '../../../shared/logger/Logger';
 import { MailingService, cleanFields } from '../../../application/mailing/MailingService';
@@ -6,11 +6,18 @@ import { isBrand, mauticEnabled, type Brand } from '../../../infrastructure/mail
 import { CALLER_PROP } from '../auth/InternalAuth';
 import { clientIp } from '../ClientIp';
 import { RateLimiter } from '../RateLimiter';
+import { requireTurnstile, type TurnstileOptions } from '../Turnstile';
 
 const logger = new Logger('MailingController');
 
 /** Legacy links are clicked from old e-mails: generous, but a scan of codes is cut off (LEGACY_MAIL_RATE_LIMIT_PER_HOUR). */
 const legacyLimiter = new RateLimiter(parseInt(process.env.LEGACY_MAIL_RATE_LIMIT_PER_HOUR || '', 10) || 60, 60 * 60 * 1000);
+/** Mautic form submissions checked per visitor IP (MAUTIC_FORM_RATE_LIMIT_PER_HOUR); the edge nginx limits too. */
+const formLimiter = new RateLimiter(parseInt(process.env.MAUTIC_FORM_RATE_LIMIT_PER_HOUR || '', 10) || 30, 60 * 60 * 1000);
+
+/** RFC 8058: a mailbox provider's one-click unsubscribe is a POST whose body is exactly this field and value. */
+export const ONE_CLICK_FIELD = 'List-Unsubscribe';
+export const ONE_CLICK_VALUE = 'One-Click';
 
 const BRAND_NAME: Record<Brand, { name: string; site: string }> = {
   hipnoticus: { name: 'Hipnoticus', site: 'https://www.hipnoterapia.org' },
@@ -24,14 +31,19 @@ function subscribeCallers(): Set<string> {
 
 const esc = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 
-export function legacyPage(brand: Brand, title: string, text: string): string {
+/** `confirmButton`: adds a POST form to the same URL (query kept) with confirm=1 and that button label. */
+export function legacyPage(brand: Brand, title: string, text: string, confirmButton?: string): string {
   const b = BRAND_NAME[brand];
+  const form = confirmButton
+    ? `<form method="post"><input type="hidden" name="confirm" value="1"><button type="submit">${esc(confirmButton)}</button></form>`
+    : '';
   return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="robots" content="noindex">`
     + `<meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)} - ${esc(b.name)}</title>`
     + `<style>body{font-family:Arial,Helvetica,sans-serif;background:#f4f4f7;color:#222;margin:0;padding:48px 16px}`
     + `main{max-width:560px;margin:auto;background:#fff;border-radius:8px;padding:32px;box-shadow:0 1px 4px rgba(0,0,0,.08)}`
-    + `h1{font-size:22px;margin-top:0}a{color:#1a6fb5}</style></head><body><main><h1>${esc(title)}</h1><p>${esc(text)}</p>`
-    + `<p><a href="${b.site}">${esc(b.name)}</a></p></main></body></html>`;
+    + `h1{font-size:22px;margin-top:0}a{color:#1a6fb5}button{font-size:16px;padding:10px 20px;border:0;border-radius:6px;`
+    + `background:#1a6fb5;color:#fff;cursor:pointer}</style></head><body><main><h1>${esc(title)}</h1><p>${esc(text)}</p>`
+    + `${form}<p><a href="${b.site}">${esc(b.name)}</a></p></main></body></html>`;
 }
 
 /**
@@ -39,14 +51,35 @@ export function legacyPage(brand: Brand, title: string, text: string): string {
  *
  * POST /mailing/subscribe          internal callers only (X-Caller + X-Caller-Token, MAILING_SUBSCRIBE_CALLERS): the
  *                                  WordPress plugins post here instead of holding Mautic credentials.
- * GET  /mailing/legacy/unsubscribe public; the email.* nginx sends Interspire's unsubscribe.php here.
+ * GET  /mailing/legacy/unsubscribe public; the email.* nginx sends Interspire's unsubscribe.php here. Shows a confirm
+ *                                  button only: a GET (a person, or a mail scanner pre-fetching links) never unsubscribes.
+ * POST /mailing/legacy/unsubscribe public; unsubscribes when the body has confirm=1 (the button) or is the RFC 8058
+ *                                  one-click "List-Unsubscribe=One-Click" of a mailbox provider. M, C, L in the query.
  * GET  /mailing/legacy/confirm     public; the same for confirm.php.
- * Everything answers 503 while MAUTIC_ENABLED is not true (production default until the cutover).
+ * POST /mailing/form-turnstile     public (Docker networks only, not on the gateway): the email.* nginx asks whether
+ *                                  the Turnstile token of a Mautic form submission is valid before passing it on.
+ * Everything except form-turnstile answers 503 while MAUTIC_ENABLED is not true (production default until the cutover).
  */
 @ApiTags('Mailing')
 @Controller('mailing')
 export class MailingController {
+  /** Turnstile options per call (tests replace it); MAUTIC_TURNSTILE_SECRET, never Moses's TURNSTILE_SECRET. */
+  turnstileOpts: () => TurnstileOptions = () => ({ secret: process.env.MAUTIC_TURNSTILE_SECRET || '' });
+
   constructor(@Inject('MAILING') private readonly mailing: MailingService) {}
+
+  @Post('form-turnstile')
+  @HttpCode(204)
+  @ApiOperation({ summary: 'Check the Turnstile token of a Mautic form submission (called by the email.* nginx)' })
+  async formTurnstile(@Body() body: any, @Req() req: any): Promise<void> {
+    const brand = body?.brand;
+    if (!isBrand(brand)) throw new HttpException({ error: 'unknown brand' }, HttpStatus.BAD_REQUEST);
+    const ip = clientIp(req);
+    formLimiter.check(ip, 'envio de formulário');
+    // Widget "Mautic email" (email.hipnoterapia.org, email.hipnoonline.com.br); its own secret, not Moses's
+    await requireTurnstile(body?.token, ip, `Mautic form ${brand}`, this.turnstileOpts());
+    logger.info(`mailing form-turnstile brand=${brand} ok`);
+  }
 
   @Post('subscribe')
   @ApiOperation({ summary: 'Subscribe an address to an imported Interspire list on Mautic (internal callers only)' })
@@ -73,9 +106,18 @@ export class MailingController {
   }
 
   @Get('legacy/unsubscribe')
-  @ApiOperation({ summary: 'Interspire unsubscribe.php links of old e-mails (public, via the email.* nginx)' })
+  @ApiOperation({ summary: 'Interspire unsubscribe.php links of old e-mails: confirm page only (public, via the email.* nginx)' })
   async legacyUnsubscribe(@Query() q: Record<string, string>, @Req() req: any, @Res() res: any) {
-    return this.legacy(q, req, res, 'unsubscribe');
+    return this.legacy(q, req, res, 'unsubscribe-page');
+  }
+
+  @Post('legacy/unsubscribe')
+  @ApiOperation({ summary: 'Interspire unsubscribe.php: confirm button (confirm=1) or RFC 8058 one-click POST' })
+  async legacyUnsubscribePost(@Query() q: Record<string, string>, @Body() body: any, @Req() req: any, @Res() res: any) {
+    const b = body && typeof body === 'object' ? body : {};
+    const oneClick = String(b[ONE_CLICK_FIELD] ?? '') === ONE_CLICK_VALUE;
+    const confirmed = String(b.confirm ?? '') === '1';
+    return this.legacy(q, req, res, oneClick || confirmed ? 'unsubscribe' : 'unsubscribe-page', oneClick ? 'one-click' : 'button');
   }
 
   @Get('legacy/confirm')
@@ -84,27 +126,33 @@ export class MailingController {
     return this.legacy(q, req, res, 'confirm');
   }
 
-  private async legacy(q: Record<string, string>, req: any, res: any, kind: 'unsubscribe' | 'confirm') {
+  private async legacy(q: Record<string, string>, req: any, res: any, kind: 'unsubscribe-page' | 'unsubscribe' | 'confirm',
+                       via = 'link') {
     // Interspire parsed its parameters case-insensitively (it lowercased the keys)
     const p: Record<string, string> = {};
     for (const [k, v] of Object.entries(q ?? {})) p[k.toLowerCase()] = Array.isArray(v) ? String(v[0]) : String(v ?? '');
     const brand = p.brand;
-    const send = (status: number, title: string, text: string) => {
+    const send = (status: number, title: string, text: string, button?: string) => {
       res.status(status).set('Content-Type', 'text/html; charset=utf-8').set('Cache-Control', 'no-store')
-        .send(legacyPage(isBrand(brand) ? brand : 'hipnoticus', title, text));
+        .set('X-Robots-Tag', 'noindex').send(legacyPage(isBrand(brand) ? brand : 'hipnoticus', title, text, button));
     };
     if (!isBrand(brand)) return send(404, 'Link inválido', 'Este link não é mais válido.');
     try {
-      legacyLimiter.check(clientIp(req), kind === 'unsubscribe' ? 'descadastro' : 'confirmação');
+      legacyLimiter.check(clientIp(req), kind === 'confirm' ? 'confirmação' : 'descadastro');
     } catch {
       return send(429, 'Muitas tentativas', 'Aguarde alguns minutos e tente novamente.');
+    }
+    if (kind === 'unsubscribe-page') {
+      // Nothing is looked up or written here, and the address is not shown: only the button that POSTs back.
+      return send(200, 'Confirmar descadastro', 'Para não receber mais nossos e-mails, confirme no botão abaixo.',
+        'Confirmar descadastro');
     }
     if (!mauticEnabled()) return send(503, 'Indisponível', 'Serviço temporariamente indisponível. Tente novamente mais tarde.');
     try {
       const r = kind === 'unsubscribe'
         ? await this.mailing.legacyUnsubscribe(brand, p.m, p.c, p.l)
         : await this.mailing.legacyConfirm(brand, p.e, p.c);
-      logger.info(`mailing legacy ${kind} brand=${brand} outcome=${r.outcome}`);
+      logger.info(`mailing legacy ${kind} brand=${brand} via=${via} outcome=${r.outcome}`);
       if (r.outcome === 'done') {
         return kind === 'unsubscribe'
           ? send(200, 'Descadastro confirmado', `O endereço ${r.email} não receberá mais nossos e-mails.`)
