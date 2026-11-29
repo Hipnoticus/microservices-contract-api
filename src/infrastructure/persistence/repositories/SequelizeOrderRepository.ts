@@ -11,6 +11,18 @@ export function orderIp(v: unknown): string | null {
   return s && s.length <= 45 && isIP(s) ? s : null;
 }
 
+/**
+ * Pending boleto/bolepix orders of the last N days (Banco Inter webhook PIX fallback).
+ * Sequelize only substitutes a named replacement after whitespace, "(", ",", "=" or ">", so "-:days"
+ * reached SQL Server unchanged ("Incorrect syntax near ':'"): the offset is passed already negative.
+ */
+export const RECENT_PENDING_BOLETO_SQL = `SELECT TOP (:limit) ID FROM tbOrders
+       WHERE OrderStatusID = 1 AND FormaPagamento = 4 AND Identifier IS NOT NULL AND Identifier <> ''
+         AND DateCreated > DATEADD(day, :minusDays, GETDATE())
+       ORDER BY ID DESC`;
+export function recentPendingBoletoReplacements(days: number, limit: number): { minusDays: number; limit: number } {
+  return { minusDays: -Math.abs(Math.trunc(Number(days) || 0)), limit: Math.max(1, Math.trunc(Number(limit) || 1)) };
+}
 export class SequelizeOrderRepository implements IOrderRepository {
   async findAll(): Promise<Order[]> {
     const models = await OrderModel.findAll({ order: [['id', 'DESC']], limit: 100 });
@@ -106,11 +118,8 @@ export class SequelizeOrderRepository implements IOrderRepository {
 
   async recentPendingBoletoOrderIds(days: number, limit: number): Promise<number[]> {
     const rows = await OrderModel.sequelize!.query<any>(
-      `SELECT TOP (:limit) ID FROM tbOrders
-       WHERE OrderStatusID = 1 AND FormaPagamento = 4 AND Identifier IS NOT NULL AND Identifier <> ''
-         AND DateCreated > DATEADD(day, -:days, GETDATE())
-       ORDER BY ID DESC`,
-      { replacements: { days, limit }, type: QueryTypes.SELECT },
+      RECENT_PENDING_BOLETO_SQL,
+      { replacements: recentPendingBoletoReplacements(days, limit), type: QueryTypes.SELECT },
     );
     return rows.map((r) => Number(r.ID));
   }
