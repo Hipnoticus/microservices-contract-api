@@ -2,12 +2,13 @@
  * Callers that may use only some routes of ContractAPI. Internal-call authentication (InternalAuth.ts) says who is
  * calling; this narrows what a low-trust caller may call. The Hipnoticus WordPress site gets a caller token so it never
  * holds Mautic credentials, but WordPress is a large attack surface: its token is good for POST /mailing/subscribe
- * and nothing else.
+ * and POST /mailing/staff-notice (always to the staff address, never a caller-chosen one) and nothing else.
  */
 import { CALLER_PROP, matches } from './InternalAuth';
 
 export const CALLER_ROUTE_LIMITS: Record<string, string[]> = {
-  'hipnoticus-site': ['POST /mailing/subscribe'],
+  // POST /mailing/staff-notice: the signup forms' staff notices in the Hipnoticus e-mail layout (fixed recipient)
+  'hipnoticus-site': ['POST /mailing/subscribe', 'POST /mailing/staff-notice'],
   // Amode's identity service relays the lead and sign-up pages of amode.hipnoticus.com.br
   'amode': ['POST /mailing/subscribe'],
 };

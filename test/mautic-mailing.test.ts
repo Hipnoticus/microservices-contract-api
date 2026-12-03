@@ -7,7 +7,7 @@ import { join } from 'path';
 import { HttpException } from '@nestjs/common';
 import { MauticClient, mauticConfig, mauticEnabled, DNC_UNSUBSCRIBED } from '../src/infrastructure/mailing/MauticClient';
 import { MailingService, cleanFields } from '../src/application/mailing/MailingService';
-import { MailingController } from '../src/interfaces/http/controllers/MailingController';
+import { MailingController, cleanNotice, staffNoticeHtml } from '../src/interfaces/http/controllers/MailingController';
 import { LeadController } from '../src/interfaces/http/controllers/LeadController';
 import { CALLER_PROP } from '../src/interfaces/http/auth/InternalAuth';
 import { allowedForCaller, callerRoutesMiddleware } from '../src/interfaces/http/auth/CallerRoutes';
@@ -389,6 +389,9 @@ describe('CallerRoutes: the WordPress caller token only works on POST /mailing/s
     expect(allowedForCaller('hipnoticus-site', 'POST', '/mailing/subscribe')).toBe(true);
     expect(allowedForCaller('hipnoticus-site', 'POST', '/mailing/subscribe/?x=1')).toBe(true);
     expect(allowedForCaller('hipnoticus-site', 'GET', '/mailing/subscribe')).toBe(false);
+    expect(allowedForCaller('hipnoticus-site', 'POST', '/mailing/staff-notice')).toBe(true);
+    expect(allowedForCaller('amode', 'POST', '/mailing/staff-notice')).toBe(false);
+    expect(allowedForCaller('hipnoticus-site', 'POST', '/mailing/unsubscribe')).toBe(false);
     expect(allowedForCaller('hipnoticus-site', 'POST', '/payments/external/charge')).toBe(false);
     expect(allowedForCaller('HIPNOTICUS-SITE', 'GET', '/admin/customers')).toBe(false);
     expect(allowedForCaller('hipno-online', 'POST', '/payments/external/charge')).toBe(true);
@@ -407,5 +410,51 @@ describe('CallerRoutes: the WordPress caller token only works on POST /mailing/s
     expect(res.statusCode).toBe(403);
     callerRoutesMiddleware(undefined, () => undefined)({ [CALLER_PROP]: 'hipnoticus-site', method: 'POST', originalUrl: '/mailing/subscribe' }, res, () => { nexted = true; });
     expect(nexted).toBe(true);
+  });
+});
+
+describe('POST /mailing/staff-notice (signup forms, Hipnoticus e-mail layout)', () => {
+  const st = async (p: Promise<unknown>) => { try { await p; return 202; } catch (e) { return e instanceof HttpException ? e.getStatus() : -1; } };
+  const make = (sent: any[], fail = false) => {
+    const c = new MailingController({} as any);
+    c.noticeSender = async (m) => { if (fail) throw new Error('down'); sent.push(m); };
+    return c;
+  };
+  const body = {
+    subject: '[Hipnoticus] New Subscription success\r\nBcc: x@evil.com', title: 'Novo cadastro', outcome: 'success',
+    intro: 'Novo cadastro na lista.\\nNome: <b>Ana</b>',
+    rows: [['E-mail', 'ana@gmail.com'], ['Pop-up', 'Técnicas Hipnóticas (#3422)'], { label: 'Telefone', value: '' }],
+  };
+
+  test('only the WordPress caller; fixed recipient; text escaped; subject on one line', async () => {
+    const sent: any[] = [];
+    expect(await st(make(sent).staffNotice(body, {}))).toBe(403);
+    expect(await st(make(sent).staffNotice(body, { [CALLER_PROP]: 'gateway' }))).toBe(403);
+    expect(await st(make(sent).staffNotice(body, { [CALLER_PROP]: 'amode' }))).toBe(403);
+    expect(sent.length).toBe(0);
+    expect(await make(sent).staffNotice({ ...body, to: 'other@evil.com' }, { [CALLER_PROP]: 'hipnoticus-site' })).toEqual({ success: true });
+    expect(sent[0].to).toBe('contato@hipnoterapia.org');
+    expect(sent[0].subject).toBe('[Hipnoticus] New Subscription success Bcc: x@evil.com');
+    expect(sent[0].content).toContain('Técnicas Hipnóticas (#3422)');
+    expect(sent[0].content).toContain('Nome: &lt;b&gt;Ana&lt;/b&gt;');
+    expect(sent[0].content).toContain('Novo cadastro na lista.<br />');
+    expect(sent[0].content).toContain('Cadastro concluído');
+    expect(sent[0].content).toContain('&mdash;');
+  });
+
+  test('failure notice, missing subject 400, EmailAPI down 502', async () => {
+    const sent: any[] = [];
+    await make(sent).staffNotice({ ...body, outcome: 'failure' }, { [CALLER_PROP]: 'hipnoticus-site' });
+    expect(sent[0].content).toContain('Cadastro não concluído');
+    expect(await st(make(sent).staffNotice({ rows: [] }, { [CALLER_PROP]: 'hipnoticus-site' }))).toBe(400);
+    expect(await st(make(sent, true).staffNotice(body, { [CALLER_PROP]: 'hipnoticus-site' }))).toBe(502);
+  });
+
+  test('cleanNotice limits rows and lengths; html is a full document for EmailLayout', () => {
+    const n = cleanNotice({ subject: 's', rows: Array.from({ length: 40 }, (_, i) => [`k${i}`, 'v'.repeat(900)]) });
+    expect(n.rows.length).toBe(25);
+    expect(n.rows[0][1].length).toBe(500);
+    expect(n.outcome).toBe('success');
+    expect(staffNoticeHtml(n)).toMatch(/^<!DOCTYPE html>.*<body>.*<\/body><\/html>$/s);
   });
 });
