@@ -98,6 +98,18 @@ export class MauticClient {
     await this.call('POST', `contacts/${contactId}/dnc/email/add`, { reason, comments });
   }
 
+  /**
+   * Lifts an e-mail do-not-contact that is only an unsubscribe (reason 1). A bounce (2) or a manual block (3)
+   * stays. @return true when it was lifted.
+   */
+  async liftUnsubscribe(contactId: number): Promise<boolean> {
+    const r = await this.call('GET', `contacts/${contactId}`);
+    const dnc = (Array.isArray(r?.contact?.doNotContact) ? r.contact.doNotContact : [])
+      .filter((d: any) => String(d?.channel ?? 'email') === 'email');
+    if (!dnc.length || dnc.some((d: any) => Number(d?.reason) !== DNC_UNSUBSCRIBED)) return false;
+    await this.call('POST', `contacts/${contactId}/dnc/email/remove`);
+    return true;
+  }
   async removeTags(contactId: number, tags: string[]): Promise<void> {
     if (!tags.length) return;
     await this.call('PATCH', `contacts/${contactId}/edit`, { tags: tags.map(t => '-' + t) });

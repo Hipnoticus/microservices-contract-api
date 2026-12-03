@@ -1,12 +1,12 @@
 import { Controller, Get, Post, Body, Query, Req, Res, HttpCode, HttpException, HttpStatus, Inject } from '@nestjs/common';
 import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { Logger } from '../../../shared/logger/Logger';
-import { MailingService, cleanFields } from '../../../application/mailing/MailingService';
+import { MailingService, cleanFields, cleanTags } from '../../../application/mailing/MailingService';
 import { isBrand, mauticEnabled, type Brand } from '../../../infrastructure/mailing/MauticClient';
 import { CALLER_PROP } from '../auth/InternalAuth';
 import { clientIp } from '../ClientIp';
 import { RateLimiter } from '../RateLimiter';
-import { requireTurnstile, type TurnstileOptions } from '../Turnstile';
+import { requireTurnstile, TURNSTILE_BODY_FIELD, type TurnstileOptions } from '../Turnstile';
 
 const logger = new Logger('MailingController');
 
@@ -24,10 +24,16 @@ const BRAND_NAME: Record<Brand, { name: string; site: string }> = {
   hipnoonline: { name: 'Hipno Online', site: 'https://hipnoonline.com.br' },
 };
 
-/** Callers allowed on POST /mailing/subscribe (MAILING_SUBSCRIBE_CALLERS, default the Hipnoticus WordPress site). */
+/**
+ * Callers allowed on POST /mailing/subscribe and /mailing/unsubscribe (MAILING_SUBSCRIBE_CALLERS): the Hipnoticus
+ * WordPress site, Amode's identity service and Hipno Online's Magento, each with its own caller token.
+ */
 function subscribeCallers(): Set<string> {
-  return new Set((process.env.MAILING_SUBSCRIBE_CALLERS || 'hipnoticus-site').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+  return new Set((process.env.MAILING_SUBSCRIBE_CALLERS || 'hipnoticus-site,amode,hipno-online').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
 }
+/** Public signup forms relayed by a caller (body.turnstileToken present), per visitor IP (MAILING_FORM_RATE_LIMIT_PER_HOUR). */
+const publicFormLimiter = new RateLimiter(parseInt(process.env.MAILING_FORM_RATE_LIMIT_PER_HOUR || '', 10) || 20, 60 * 60 * 1000);
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,190}\.[a-z]{2,}$/i;
 
 const esc = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 
@@ -50,7 +56,10 @@ export function legacyPage(brand: Brand, title: string, text: string, confirmBut
  * Mailing lists on Mautic (replaces Interspire's xml.php; websites/mautic/README.md).
  *
  * POST /mailing/subscribe          internal callers only (X-Caller + X-Caller-Token, MAILING_SUBSCRIBE_CALLERS): the
- *                                  WordPress plugins post here instead of holding Mautic credentials.
+ *                                  WordPress plugins and forms, Amode's lead and sign-up pages (through its identity
+ *                                  service) and Hipno Online's Magento post here instead of holding Mautic credentials.
+ *                                  A relayed public form also sends the visitor's Turnstile token (checked here).
+ * POST /mailing/unsubscribe        the same callers: do-not-contact and off the list segment (Hipno Online opt-outs).
  * GET  /mailing/legacy/unsubscribe public; the email.* nginx sends Interspire's unsubscribe.php here. Shows a confirm
  *                                  button only: a GET (a person, or a mail scanner pre-fetching links) never unsubscribes.
  * POST /mailing/legacy/unsubscribe public; unsubscribes when the body has confirm=1 (the button) or is the RFC 8058
@@ -81,26 +90,62 @@ export class MailingController {
     logger.info(`mailing form-turnstile brand=${brand} ok`);
   }
 
-  @Post('subscribe')
-  @ApiOperation({ summary: 'Subscribe an address to an imported Interspire list on Mautic (internal callers only)' })
-  async subscribe(@Body() body: any, @Req() req: any) {
+  /** Turnstile of the public signup forms relayed by callers (widget "Signup forms"); MAILING_TURNSTILE_SECRET. */
+  formTurnstileOpts: () => TurnstileOptions = () => ({ secret: process.env.MAILING_TURNSTILE_SECRET || '' });
+  private allowedCaller(req: any): string {
     const caller = String(req?.[CALLER_PROP] ?? '').toLowerCase();
     if (!caller || caller === 'gateway' || !subscribeCallers().has(caller)) {
       throw new HttpException({ success: false, error: 'caller not allowed' }, HttpStatus.FORBIDDEN);
     }
     if (!mauticEnabled()) throw new HttpException({ success: false, error: 'mailing disabled' }, HttpStatus.SERVICE_UNAVAILABLE);
+    return caller;
+  }
+  private target(body: any): { brand: Brand; list: number; email: string } {
     const brand = body?.brand ?? 'hipnoticus';
     const list = Number(body?.list);
     const email = String(body?.email ?? '').trim().toLowerCase();
-    if (!isBrand(brand) || !Number.isInteger(list) || list <= 0 || !/^[^\s@]{1,64}@[^\s@]{1,190}\.[a-z]{2,}$/i.test(email)) {
+    if (!isBrand(brand) || !Number.isInteger(list) || list <= 0 || !EMAIL_RE.test(email)) {
       throw new HttpException({ success: false, error: 'brand, list and a valid email are required' }, HttpStatus.BAD_REQUEST);
     }
+    return { brand, list, email };
+  }
+  /**
+   * body: brand, list (Interspire list id = segment iem-list-<id>), email, fields (aliases), tags (slugs),
+   * resubscribe (the person's own signup lifts an earlier unsubscribe), and for a public form the visitor's
+   * turnstileToken + remoteIp: when the key turnstileToken is present the token must pass Cloudflare
+   * (MAILING_TURNSTILE_SECRET, fail closed in production) and the visitor IP is rate limited.
+   */
+  @Post('subscribe')
+  @ApiOperation({ summary: 'Subscribe an address to an imported Interspire list on Mautic (internal callers only)' })
+  async subscribe(@Body() body: any, @Req() req: any) {
+    const caller = this.allowedCaller(req);
+    const { brand, list, email } = this.target(body);
+    if (body && typeof body === 'object' && Object.prototype.hasOwnProperty.call(body, TURNSTILE_BODY_FIELD)) {
+      const ip = typeof body.remoteIp === 'string' && /^[0-9a-fA-F:.]{3,45}$/.test(body.remoteIp) ? body.remoteIp : 'unknown';
+      publicFormLimiter.check(`${caller}:${ip}`, 'cadastro');
+      await requireTurnstile(body[TURNSTILE_BODY_FIELD], ip, `mailing subscribe ${caller}`, this.formTurnstileOpts());
+    }
     try {
-      const contact = await this.mailing.subscribe(brand, list, email, cleanFields(body?.fields), [`source-${caller}`]);
+      const contact = await this.mailing.subscribe(brand, list, email, cleanFields(body?.fields),
+        [`source-${caller}`, ...cleanTags(body?.tags)], { resubscribe: body?.resubscribe === true });
       logger.info(`mailing subscribe caller=${caller} brand=${brand} list=${list} contact=${contact}`);
       return { success: true, contact };
     } catch (e: any) {
       logger.error(`mailing subscribe failed caller=${caller} brand=${brand} list=${list}: ${e.message}`);
+      throw new HttpException({ success: false, error: 'mailing provider error' }, HttpStatus.BAD_GATEWAY);
+    }
+  }
+  @Post('unsubscribe')
+  @ApiOperation({ summary: 'Unsubscribe an address (do-not-contact) and take it off a list segment (internal callers only)' })
+  async unsubscribe(@Body() body: any, @Req() req: any) {
+    const caller = this.allowedCaller(req);
+    const { brand, list, email } = this.target(body);
+    try {
+      const found = await this.mailing.unsubscribe(brand, list, email, `Unsubscribed through ${caller} (list ${list})`);
+      logger.info(`mailing unsubscribe caller=${caller} brand=${brand} list=${list} found=${found}`);
+      return { success: true, found };
+    } catch (e: any) {
+      logger.error(`mailing unsubscribe failed caller=${caller} brand=${brand} list=${list}: ${e.message}`);
       throw new HttpException({ success: false, error: 'mailing provider error' }, HttpStatus.BAD_GATEWAY);
     }
   }

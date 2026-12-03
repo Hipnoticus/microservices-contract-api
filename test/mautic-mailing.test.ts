@@ -162,7 +162,7 @@ describe('MailingController', () => {
     const body = { brand: 'hipnoticus', list: 24, email: 'curso@gmail.com', fields: { firstname: 'C' } };
     expect(await status(ctl().subscribe(body, {}))).toBe(403);
     expect(await status(ctl().subscribe(body, { [CALLER_PROP]: 'gateway' }))).toBe(403);
-    expect(await status(ctl().subscribe(body, { [CALLER_PROP]: 'hipno-online' }))).toBe(403);
+    expect(await status(ctl().subscribe(body, { [CALLER_PROP]: 'pendulo' }))).toBe(403);
     expect(calls.length).toBe(0);
     segments.push({ id: 19, alias: 'iem-list-24' });
     expect(await ctl().subscribe(body, { [CALLER_PROP]: 'hipnoticus-site' })).toEqual({ success: true, contact: 100 });
@@ -177,6 +177,69 @@ describe('MailingController', () => {
     process.env.MAUTIC_ENABLED = 'false';
     expect(await status(ctl().subscribe({ list: 1, email: 'a@b.com' }, who))).toBe(503);
     expect(calls.length).toBe(0);
+  });
+
+  test('Amode and Hipno Online are subscribe callers by default; caller tags are slugs, source-* is ours', async () => {
+    segments.push({ id: 21, alias: 'iem-list-27' });
+    const body = { brand: 'hipnoticus', list: 27, email: 'rh@empresa.com.br', fields: { firstname: 'R', iem_empresa: 'Empresa' },
+      tags: ['amode-customer', 'source-forged', 'Bad Tag', 'amode-customer'] };
+    expect(await ctl().subscribe(body, { [CALLER_PROP]: 'amode' })).toEqual({ success: true, contact: 100 });
+    const created = calls.find(c => c.url.endsWith('/contacts/new'))!;
+    expect(created.body.tags).toEqual(['source-amode', 'amode-customer']);
+    expect(created.body.iem_empresa).toBe('Empresa');
+    expect(calls.some(c => c.url.endsWith('/segments/21/contact/100/add'))).toBe(true);
+    expect(await status(ctl().subscribe({ ...body, email: 'x@y.com' }, { [CALLER_PROP]: 'hipno-online' }))).toBe(200);
+  });
+
+  test('a relayed public form needs a Turnstile token that passes (widget secret, visitor IP)', async () => {
+    segments.push({ id: 22, alias: 'iem-list-28' });
+    const sv: any[] = [];
+    let ok = true;
+    const f = async (_u: string, init: any) => { sv.push(String(init.body)); return { ok: true, status: 200, json: async () => ({ success: ok }) }; };
+    const c = ctl();
+    c.formTurnstileOpts = () => ({ secret: 'signup-widget-secret', production: true, fetchFn: f as any });
+    const who = { [CALLER_PROP]: 'hipnoticus-site' };
+    const body = { brand: 'hipnoticus', list: 28, email: 'leitor@gmail.com', remoteIp: '198.51.100.20' };
+    expect(await status(c.subscribe({ ...body, turnstileToken: '' }, who))).toBe(403);
+    expect(sv.length).toBe(0);
+    ok = false;
+    expect(await status(c.subscribe({ ...body, turnstileToken: 'bad' }, who))).toBe(403);
+    expect(calls.length).toBe(0);
+    ok = true;
+    expect(await status(c.subscribe({ ...body, turnstileToken: 'tok' }, who))).toBe(200);
+    const form = new URLSearchParams(sv[1]);
+    expect(form.get('secret')).toBe('signup-widget-secret');
+    expect(form.get('remoteip')).toBe('198.51.100.20');
+    // without the key (server-side signups such as the hourly course backfill) Turnstile is not asked
+    expect(await status(c.subscribe(body, who))).toBe(200);
+    expect(sv.length).toBe(2);
+  });
+
+  test('resubscribe lifts an unsubscribe but never a bounce', async () => {
+    let dnc: any[] = [{ reason: 1, channel: 'email' }];
+    const removed: string[] = [];
+    const f = async (url: string, init: any = {}) => {
+      if (url.endsWith('/contacts/100') && init.method === 'GET') return { status: 200, text: async () => JSON.stringify({ contact: { id: 100, doNotContact: dnc } }) };
+      if (url.endsWith('/dnc/email/remove')) removed.push(url);
+      return fakeFetch(url, init);
+    };
+    const svc = new MailingService(() => new MauticClient(cfg, f), dir);
+    await svc.subscribe('hipnoticus', 26, 'volta@gmail.com', {}, [], { resubscribe: true });
+    expect(removed.length).toBe(1);
+    dnc = [{ reason: 2, channel: 'email' }];
+    await svc.subscribe('hipnoticus', 26, 'volta@gmail.com', {}, [], { resubscribe: true });
+    expect(removed.length).toBe(1);
+    await svc.subscribe('hipnoticus', 26, 'volta@gmail.com', {}, []);
+    expect(removed.length).toBe(1);
+  });
+
+  test('POST /mailing/unsubscribe: do-not-contact and off the segment; unknown address is not an error', async () => {
+    const who = { [CALLER_PROP]: 'hipno-online' };
+    expect(await ctl().unsubscribe({ brand: 'hipnoticus', list: 10, email: 'Maria.Silva@gmail.com' }, who)).toEqual({ success: true, found: true });
+    expect(calls.find(c => c.url.endsWith('/contacts/41/dnc/email/add'))!.body.reason).toBe(DNC_UNSUBSCRIBED);
+    expect(calls.some(c => c.url.endsWith('/segments/7/contact/41/remove'))).toBe(true);
+    expect(await ctl().unsubscribe({ brand: 'hipnoticus', list: 10, email: 'nobody@gmail.com' }, who)).toEqual({ success: true, found: false });
+    expect(await status(ctl().unsubscribe({ brand: 'hipnoticus', list: 10, email: 'a@b.com' }, { [CALLER_PROP]: 'pendulo' }))).toBe(403);
   });
 
   const LINK = { brand: 'hipnoticus', m: '1234', C: 'abcdef0123456789', L: '10', N: '5' };
@@ -329,6 +392,9 @@ describe('CallerRoutes: the WordPress caller token only works on POST /mailing/s
     expect(allowedForCaller('hipnoticus-site', 'POST', '/payments/external/charge')).toBe(false);
     expect(allowedForCaller('HIPNOTICUS-SITE', 'GET', '/admin/customers')).toBe(false);
     expect(allowedForCaller('hipno-online', 'POST', '/payments/external/charge')).toBe(true);
+    expect(allowedForCaller('amode', 'POST', '/mailing/subscribe')).toBe(true);
+    expect(allowedForCaller('amode', 'POST', '/mailing/unsubscribe')).toBe(false);
+    expect(allowedForCaller('amode', 'POST', '/payments/external/charge')).toBe(false);
     expect(allowedForCaller('gateway', 'GET', '/admin/customers')).toBe(true);
     expect(allowedForCaller(undefined, 'GET', '/packages')).toBe(true);
   });

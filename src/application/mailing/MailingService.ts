@@ -35,6 +35,13 @@ export function cleanFields(input: unknown): Record<string, string> {
   return out;
 }
 
+/** Tags a caller may add ("amode-customer", "pdf-lead-magnet"): lowercase slugs, at most 5; "source-*" is ours. */
+export function cleanTags(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const out = input.map(t => String(t ?? '').trim().toLowerCase())
+    .filter(t => /^[a-z0-9][a-z0-9-]{0,39}$/.test(t) && !t.startsWith('source-'));
+  return [...new Set(out)].slice(0, 5);
+}
 const sha = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
 
 export class MailingService {
@@ -45,14 +52,35 @@ export class MailingService {
     private readonly legacyDir = process.env.MAILING_LEGACY_DIR || '/app/data/mailing-legacy',
   ) {}
 
-  /** Adds (or updates) a contact and puts it on the segment of an imported Interspire list ("iem-list-<id>"). */
-  async subscribe(brand: Brand, listId: number, email: string, fields: Record<string, string>, tags: string[] = []): Promise<number> {
+  /**
+   * Adds (or updates) a contact and puts it on the segment of an imported Interspire list ("iem-list-<id>").
+   * `resubscribe`: the person asked for it here and now (Hipno Online's own signup forms), so an earlier
+   * unsubscribe (do-not-contact reason "unsubscribed") is lifted, as Interspire's reactivation did. A bounced
+   * address stays do-not-contact.
+   */
+  async subscribe(brand: Brand, listId: number, email: string, fields: Record<string, string>, tags: string[] = [],
+                  opts: { resubscribe?: boolean } = {}): Promise<number> {
     const m = this.client(brand);
     const contact = await m.upsertContact(email.trim().toLowerCase(), fields, tags);
     const seg = await m.segmentId(`iem-list-${listId}`);
     if (seg === null) throw new Error(`Mautic ${brand}: no segment iem-list-${listId}`);
     await m.addToSegment(seg, contact);
+    if (opts.resubscribe) await m.liftUnsubscribe(contact);
     return contact;
+  }
+  /**
+   * The person asked to stop (Hipno Online's account page and the native unsubscribe forms): do-not-contact
+   * (unsubscribed, which is global by the owner's decision of 2026-11-29) and off the list's segment.
+   * @return false when Mautic has no contact with that address (nothing to stop).
+   */
+  async unsubscribe(brand: Brand, listId: number, email: string, comment: string): Promise<boolean> {
+    const m = this.client(brand);
+    const id = await m.findContactId(email.trim().toLowerCase());
+    if (id === null) return false;
+    await m.addDoNotContact(id, DNC_UNSUBSCRIBED, comment);
+    const seg = await m.segmentId(`iem-list-${listId}`);
+    if (seg !== null) await m.removeFromSegment(seg, id).catch(() => undefined);
+    return true;
   }
 
   /** unsubscribe.php?M=<subscriberid>&C=<confirmcode>&L=<list>: do-not-contact (unsubscribed) and off that segment. */

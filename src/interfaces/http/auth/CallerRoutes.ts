@@ -8,6 +8,8 @@ import { CALLER_PROP, matches } from './InternalAuth';
 
 export const CALLER_ROUTE_LIMITS: Record<string, string[]> = {
   'hipnoticus-site': ['POST /mailing/subscribe'],
+  // Amode's identity service relays the lead and sign-up pages of amode.hipnoticus.com.br
+  'amode': ['POST /mailing/subscribe'],
 };
 
 export function allowedForCaller(caller: string | undefined, method: string, target: string,
