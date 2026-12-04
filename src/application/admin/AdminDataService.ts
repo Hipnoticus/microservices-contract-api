@@ -267,7 +267,7 @@ export class AdminDataService {
 
   async paymentMethods() {
     return this.q(`SELECT ID AS id, Name AS name, Description AS description, Parcelas AS installments, IDExt AS idExt,
-                          KeyNumber AS keyNumber, CAST(ISNULL(Blocked, 0) AS bit) AS blocked FROM tbFormasPagamento ORDER BY Name`);
+                          KeyNumber AS keyNumber, CAST(ISNULL(Blocked, 0) AS bit) AS blocked, CONVERT(varchar(19), DateCreated, 126) AS dateCreated FROM tbFormasPagamento ORDER BY Name`);
   }
 
   async savePaymentMethod(id: number | null, body: any, staffId: number) {

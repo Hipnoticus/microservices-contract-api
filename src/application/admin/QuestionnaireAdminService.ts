@@ -43,7 +43,7 @@ export class QuestionnaireAdminService {
   async questionnaires() {
     return this.q(`
       SELECT q.ID AS id, q.Name AS name, q.ShortName AS shortName, CAST(q.Description AS nvarchar(max)) AS description,
-             CAST(ISNULL(q.Blocked, 0) AS bit) AS blocked,
+             CAST(ISNULL(q.Blocked, 0) AS bit) AS blocked, CONVERT(varchar(19), q.DateCreated, 126) AS dateCreated,
              (SELECT COUNT(*) FROM tbQuestionnairesQuestions qq WHERE qq.Questionnaire = q.ID AND ISNULL(qq.Blocked, 0) = 0) AS questions,
              (SELECT COUNT(*) FROM tbQuestionnairesRequests r WHERE r.Questionnaire = q.ID AND ISNULL(r.Blocked, 0) = 0) AS requests,
              (SELECT COUNT(*) FROM tbQuestionnairesRequests r WHERE r.Questionnaire = q.ID AND ISNULL(r.Blocked, 0) = 0

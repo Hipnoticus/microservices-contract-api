@@ -233,8 +233,8 @@ export class ContentAdminService {
   /** Marcas and Categorias (tbProductsBrands, tbProductsCategories): name and description. */
   async productLookups() {
     const [categories, brands] = await Promise.all([
-      this.q('SELECT ID AS id, Name AS name, Description AS description, CAST(ISNULL(Blocked, 0) AS bit) AS blocked FROM tbProductsCategories ORDER BY Name'),
-      this.q('SELECT ID AS id, Name AS name, Description AS description, CAST(ISNULL(Blocked, 0) AS bit) AS blocked FROM tbProductsBrands ORDER BY Name'),
+      this.q('SELECT ID AS id, Name AS name, Description AS description, CAST(ISNULL(Blocked, 0) AS bit) AS blocked, CONVERT(varchar(19), DateCreated, 126) AS dateCreated FROM tbProductsCategories ORDER BY Name'),
+      this.q('SELECT ID AS id, Name AS name, Description AS description, CAST(ISNULL(Blocked, 0) AS bit) AS blocked, CONVERT(varchar(19), DateCreated, 126) AS dateCreated FROM tbProductsBrands ORDER BY Name'),
     ]);
     return { categories, brands };
   }
