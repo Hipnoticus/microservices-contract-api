@@ -1,6 +1,7 @@
 import { HttpException, HttpStatus } from '@nestjs/common';
 import { QueryTypes, Sequelize } from 'sequelize';
 import { Logger } from '../../shared/logger/Logger';
+import { describeAudit } from './AuditLabels';
 
 const logger = new Logger('AuditService');
 
@@ -219,9 +220,29 @@ export class AuditService {
              a.Status AS status, a.DurationMs AS durationMs, a.Outcome AS outcome, a.ActorType AS actorType, a.ActorID AS actorId,
              a.ActorName AS actorName, a.ActorEmail AS actorEmail, a.SubjectCustomerID AS subjectCustomerId,
              LTRIM(RTRIM(ISNULL(c.FirstName, '') + ' ' + ISNULL(c.LastName, ''))) AS subjectName, a.Service AS service, a.IP AS ip,
-             a.UserAgent AS userAgent
+             a.UserAgent AS userAgent,
+             LTRIM(RTRIM(ISNULL(ac.FirstName, '') + ' ' + ISNULL(ac.LastName, ''))) AS actorCustomerName
       FROM tbAuditLog a LEFT JOIN tbCustomers c ON c.ID = a.SubjectCustomerID
+      LEFT JOIN tbCustomers ac ON a.ActorType = 'customer' AND ac.ID = a.ActorID
       WHERE ${w} ORDER BY a.ID DESC OFFSET :offset ROWS FETCH NEXT :size ROWS ONLY`, { replacements: rep, type: QueryTypes.SELECT });
-    return { items, total: Number(total), page: p, pageSize: size };
+    return { items: (items as any[]).map(withLabels), total: Number(total), page: p, pageSize: size };
   }
+}
+
+/**
+ * What the Logs pages show: the action in words for that kind of actor (a client's own profile is not "Consultou
+ * cliente") and who acted, with a client's ID and name so it is never taken for a staff action (owner, 2026-12-04).
+ */
+export function withLabels(a: any) {
+  const id = a.actorId == null ? null : Number(a.actorId);
+  const name = String(a.actorCustomerName || a.actorName || '').trim();
+  let actorDisplay: string;
+  switch (a.actorType) {
+    case 'customer': actorDisplay = `Cliente #${id}${name ? ' · ' + name : ''}`; break;
+    case 'user': actorDisplay = `Equipe #${id}${a.actorName ? ' · ' + a.actorName : ''}`; break;
+    case 'service': actorDisplay = `Sistema (${a.actorName || 'serviço'})`; break;
+    case 'guest': actorDisplay = 'Visitante do chat'; break;
+    default: actorDisplay = 'Anônimo';
+  }
+  return { ...a, actorDisplay, description: describeAudit(a.method, a.path, a.actorType, id) };
 }
