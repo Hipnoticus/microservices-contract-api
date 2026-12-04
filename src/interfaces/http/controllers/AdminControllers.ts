@@ -164,9 +164,14 @@ export class AdminSettingsController {
   configGet(@Req() req: any, @Param('id') rawId: string) { requireModule(staffOf(req), MODULE.CONFIGURACOES); return this.data.configGet(id(rawId)); }
 
   @Put('config/:id')
-  configSave(@Req() req: any, @Param('id') rawId: string, @Body() body: { value: string }) {
+  configSave(@Req() req: any, @Param('id') rawId: string, @Body() body: { value: string; name?: string; type?: string }) {
     requireModule(staffOf(req), MODULE.CONFIGURACOES);
-    return this.data.configSave(id(rawId), body?.value, staffOf(req).id);
+    return this.data.configSave(id(rawId), body?.value, staffOf(req).id, body?.name, body?.type);
+  }
+  @Post('config')
+  configCreate(@Req() req: any, @Body() body: { name?: string; type?: string; value?: string }) {
+    requireModule(staffOf(req), MODULE.CONFIGURACOES);
+    return this.data.configCreate(body, staffOf(req).id);
   }
 }
 
