@@ -157,22 +157,8 @@ export class AdminSettingsController {
     return this.data.savePaymentMethod(id(rawId), body, staffOf(req).id);
   }
 
-  @Get('config')
-  config(@Req() req: any, @Query() q: any) { requireModule(staffOf(req), MODULE.CONFIGURACOES); return this.data.configList(q); }
-
-  @Get('config/:id')
-  configGet(@Req() req: any, @Param('id') rawId: string) { requireModule(staffOf(req), MODULE.CONFIGURACOES); return this.data.configGet(id(rawId)); }
-
-  @Put('config/:id')
-  configSave(@Req() req: any, @Param('id') rawId: string, @Body() body: { value: string; name?: string; type?: string }) {
-    requireModule(staffOf(req), MODULE.CONFIGURACOES);
-    return this.data.configSave(id(rawId), body?.value, staffOf(req).id, body?.name, body?.type);
-  }
-  @Post('config')
-  configCreate(@Req() req: any, @Body() body: { name?: string; type?: string; value?: string }) {
-    requireModule(staffOf(req), MODULE.CONFIGURACOES);
-    return this.data.configCreate(body, staffOf(req).id);
-  }
+  // Configurações (tbConfig) moved to CmsAPI /admin/config on 2026-12-04 (owner decision); ContractAPI only reads
+  // the templates and settings it uses.
 }
 
 /** Dashboard and the Google Calendar panel: any staff member, for their own data. */

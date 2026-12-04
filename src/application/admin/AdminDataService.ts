@@ -4,7 +4,7 @@ import { publishCustomerGroupChanged } from '../../infrastructure/events/Custome
 
 /**
  * Read models and small writes for the Moses admin area: customers hub, orders, treatments, payment methods,
- * tbConfig and the dashboard. SQL mirrors what ControleWeb reads and writes for the same screens.
+ * and the dashboard. SQL mirrors what ControleWeb reads and writes for the same screens.
  */
 function page(q: any): { page: number; size: number; offset: number } {
   const size = Math.min(Math.max(parseInt(q?.pageSize, 10) || 25, 1), 200);
@@ -290,64 +290,7 @@ export class AdminDataService {
     return { id };
   }
 
-  // ---- tbConfig (ControleWeb pseudo-module 9999) -----------------------------------------------------------------
-
-  async configList(query: any) {
-    const search = String(query?.search || '').trim().slice(0, 100);
-    return this.q(`
-      SELECT ID AS id, Name AS name, Type AS type, CAST(ISNULL(Blocked, 0) AS bit) AS blocked,
-             LEFT(CAST(Value AS varchar(max)), 160) AS preview, CONVERT(varchar(19), DateModified, 126) AS dateModified
-      FROM tbConfig ${search ? 'WHERE Name LIKE :like' : ''} ORDER BY Name`, { like: `%${search}%` });
-  }
-
-  async configGet(id: number) {
-    const rows = await this.q(`SELECT ID AS id, Name AS name, Type AS type, CAST(Value AS varchar(max)) AS value,
-                                      CAST(ISNULL(Blocked, 0) AS bit) AS blocked FROM tbConfig WHERE ID = :id`, { id });
-    if (!rows.length) notFound('Configuração');
-    return rows[0];
-  }
-
-  async configSave(id: number, value: string, staffId: number, name?: string, type?: string) {
-    const current = await this.configGet(id);
-    // Name and type (config_edit_topic.asp) change only when sent; the value always.
-    const n = name === undefined ? current.name : this.configName(name);
-    const t = type === undefined ? current.type : this.configType(type);
-    if (n !== current.name) await this.configUniqueName(n, id);
-    await this.db.query(`UPDATE tbConfig SET Value = :value, Name = :n, Type = :t, DateModified = GETDATE(),
-                                ModifiedBy = CAST(:staffId AS nchar(10)) WHERE ID = :id`,
-      { replacements: { id, value: String(value ?? ''), n, t, staffId } });
-    return { id };
-  }
-
-  /** config_add.asp: a new setting (name, Texto or HTML, optional value). */
-  async configCreate(body: { name?: string; type?: string; value?: string }, staffId: number) {
-    const n = this.configName(body?.name);
-    const t = this.configType(body?.type);
-    await this.configUniqueName(n, 0);
-    const rows = await this.q<{ id: number }>(`
-      INSERT INTO tbConfig (Name, Value, Type, Blocked, DateCreated, DateModified, CreatedBy, ModifiedBy)
-      OUTPUT INSERTED.ID AS id
-      VALUES (:n, :value, :t, 0, GETDATE(), GETDATE(), CAST(:staffId AS nchar(10)), CAST(:staffId AS nchar(10)))`,
-      { n, t, value: String(body?.value ?? ''), staffId });
-    return { id: rows[0].id };
-  }
-
-  private configName(name: unknown): string {
-    const n = String(name ?? '').trim();
-    if (!n || n.length > 100) throw new HttpException({ error: 'Informe a sigla (até 100 caracteres).' }, HttpStatus.BAD_REQUEST);
-    return n;
-  }
-
-  private configType(type: unknown): string {
-    const t = String(type ?? '').trim();
-    if (t !== 'Texto' && t !== 'HTML') throw new HttpException({ error: 'Tipo deve ser Texto ou HTML.' }, HttpStatus.BAD_REQUEST);
-    return t;
-  }
-
-  private async configUniqueName(name: string, exceptId: number) {
-    const dup = await this.q(`SELECT TOP 1 ID FROM tbConfig WHERE Name = :name AND ID <> :exceptId`, { name, exceptId });
-    if (dup.length) throw new HttpException({ error: `Já existe uma configuração "${name}".` }, HttpStatus.CONFLICT);
-  }
+  // tbConfig (Configurações) is CmsAPI's since 2026-12-04: /cms-service/admin/config.
 
   // ---- dashboard -------------------------------------------------------------------------------------------------
 
