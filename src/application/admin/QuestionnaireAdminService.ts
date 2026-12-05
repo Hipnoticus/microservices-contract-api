@@ -44,6 +44,7 @@ export class QuestionnaireAdminService {
     return this.q(`
       SELECT q.ID AS id, q.Name AS name, q.ShortName AS shortName, CAST(q.Description AS nvarchar(max)) AS description,
              CAST(ISNULL(q.Blocked, 0) AS bit) AS blocked, CONVERT(varchar(19), q.DateCreated, 126) AS dateCreated,
+             CAST(q.ClinicianRated AS bit) AS clinicianRated,
              (SELECT COUNT(*) FROM tbQuestionnairesQuestions qq WHERE qq.Questionnaire = q.ID AND ISNULL(qq.Blocked, 0) = 0) AS questions,
              (SELECT COUNT(*) FROM tbQuestionnairesRequests r WHERE r.Questionnaire = q.ID AND ISNULL(r.Blocked, 0) = 0) AS requests,
              (SELECT COUNT(*) FROM tbQuestionnairesRequests r WHERE r.Questionnaire = q.ID AND ISNULL(r.Blocked, 0) = 0
@@ -300,8 +301,10 @@ export class QuestionnaireAdminService {
     if (!customerId || !questionnaireId) bad('Cliente e questionário são obrigatórios.');
     const c = await this.q<any>('SELECT ID AS id, Sex AS sex FROM tbCustomers WHERE ID = :customerId', { customerId });
     if (!c.length) notFound('Cliente');
-    const qs = await this.q<any>('SELECT ID AS id, ShortName AS shortName, CAST(ISNULL(Blocked, 0) AS bit) AS blocked FROM tbQuestionnaires WHERE ID = :questionnaireId', { questionnaireId });
+    const qs = await this.q<any>('SELECT ID AS id, ShortName AS shortName, CAST(ISNULL(Blocked, 0) AS bit) AS blocked, CAST(ClinicianRated AS bit) AS clinicianRated FROM tbQuestionnaires WHERE ID = :questionnaireId', { questionnaireId });
     if (!qs.length) notFound('Questionário');
+    // The HAM-D is applied by the therapist (QuestionnaireAPI /clinician/hamd), never sent to the client (2026-12-05)
+    if (qs[0].clinicianRated === true || qs[0].clinicianRated === 1) bad('Este questionário é aplicado pelo terapeuta (Aplicar HAM-D na ficha do cliente), não é enviado ao cliente.');
     const sex = String(c[0].sex ?? '').trim().toUpperCase();
     const male = sex === '0' || sex === 'M';
     const female = sex === '1' || sex === 'F';
