@@ -37,7 +37,7 @@ All services run via `docker compose up -d` from the microservices directory.
 - BancoInterGateway: boleto creation, PDF retrieval, PIX cobranca, webhook registration
 - CieloGateway: credit card processing
 - ProcessPaymentUseCase: orchestrates payment, generates static PIX BR Code as fallback
-- Confirmation page shows: QR code image (via qrserver.com API), PIX Copia e Cola, boleto linha digitavel, PDF link
+- Confirmation page shows: QR code image (drawn in the browser by Moses with the `qrcode` library; the Pix code is never sent to a third-party QR site), PIX Copia e Cola, boleto linha digitavel, PDF link
 - Boleto PDF served via GET /payments/boleto-pdf/:nossoNumero
 - Frontend boleto URL uses getBoletoFullUrl() pointing to gateway (environment.API_URL)
 
